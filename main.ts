@@ -55,6 +55,26 @@ interface Held {
 const coins = new Map<string, Coin>();
 const held = new Map<string, Held>();
 
+// Diagnostics only (stderr, never part of the action log).
+const dbg = {
+  batches: 0,
+  tradeEvents: 0,
+  mintsSeen: 0,
+  entryChecks: 0,
+  failComplete: 0,
+  failEntered: 0,
+  failTrades: 0,
+  failHistory: 0,
+  failRealSol: 0,
+  failMomentum: 0,
+  failSize: 0,
+  failCap: 0,
+  failCash: 0,
+  failPositions: 0,
+  buys: 0,
+  sells: 0,
+};
+
 function coinFor(mint: string): Coin {
   let c = coins.get(mint);
   if (c === undefined) {
@@ -81,6 +101,7 @@ function shouldExit(h: Held, price: number, slot: number): boolean {
 await runBot({
   onBatch(state: BotState, batch: Batch): OrderInput[] {
     const orders: OrderInput[] = [];
+    dbg.batches += 1;
 
     // 1. Folds fills in: record entry prices on buy fills, drop closed positions.
     for (const fill of batch.fills) {
@@ -104,6 +125,7 @@ await runBot({
       if (e.event === 'CreateEvent') {
         c.realSol = 0n;
       } else if (e.event === 'TradeEvent') {
+        dbg.tradeEvents += 1;
         const price = Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves);
         c.prices.push(price);
         if (c.prices.length > PRICE_HISTORY) c.prices.shift();
@@ -127,6 +149,7 @@ await runBot({
         continue;
       }
       if (shouldExit(h, price, batch.slot)) {
+        dbg.sells += 1;
         orders.push({
           side: 'sell',
           mint,
@@ -140,27 +163,56 @@ await runBot({
     // 4. Entries: momentum on coins that traded in this batch.
     const maxPositions = state.hello.caps.max_open_positions;
     for (const mint of touched) {
+      dbg.entryChecks += 1;
       if (orders.length >= state.hello.caps.max_orders_per_batch) break;
-      if (state.committedPositionCount() >= maxPositions) break;
+      if (state.committedPositionCount() >= maxPositions) {
+        dbg.failPositions += 1;
+        break;
+      }
       const c = coins.get(mint);
-      if (c === undefined || c.complete || c.entered) continue;
-      if (c.trades < ENTRY_MIN_TRADES) continue;
-      if (c.prices.length <= ENTRY_LOOKBACK_TRADES) continue;
-      if (c.realSol < ENTRY_MIN_REAL_SOL_LAMPORTS) continue;
+      if (c === undefined || c.complete || c.entered) {
+        dbg.failComplete += 1;
+        continue;
+      }
+      if (c.trades < ENTRY_MIN_TRADES) {
+        dbg.failTrades += 1;
+        continue;
+      }
+      if (c.prices.length <= ENTRY_LOOKBACK_TRADES) {
+        dbg.failHistory += 1;
+        continue;
+      }
+      if (c.realSol < ENTRY_MIN_REAL_SOL_LAMPORTS) {
+        dbg.failRealSol += 1;
+        continue;
+      }
       const now = c.prices[c.prices.length - 1];
       const ref = c.prices[c.prices.length - 1 - ENTRY_LOOKBACK_TRADES];
       if (ref <= 0 || now <= 0) continue;
       // Buy only on a sharp early pump: up >= 8% over the last 5 trades.
-      if (now < (ref * (10_000 + ENTRY_MIN_PCT_BPS)) / 10_000) continue;
+      if (now < (ref * (10_000 + ENTRY_MIN_PCT_BPS)) / 10_000) {
+        dbg.failMomentum += 1;
+        continue;
+      }
       // Size: 0.08 SOL, capped at 0.8% of real reserves, floored at 0.012 SOL.
       const capByReserve = (c.realSol * BigInt(BUY_MAX_BPS_OF_REAL)) / 10_000n;
       let size = BUY_SIZE_LAMPORTS < capByReserve ? BUY_SIZE_LAMPORTS : capByReserve;
-      if (size < BUY_MIN_LAMPORTS) continue;
+      if (size < BUY_MIN_LAMPORTS) {
+        dbg.failSize += 1;
+        continue;
+      }
       if (size > state.maxBuyLamports(mint)) size = state.maxBuyLamports(mint);
-      if (size < BUY_MIN_LAMPORTS) continue;
+      if (size < BUY_MIN_LAMPORTS) {
+        dbg.failCap += 1;
+        continue;
+      }
       const need = size + state.txFeeLamports();
-      if (state.freeCashLamports() < need) continue;
+      if (state.freeCashLamports() < need) {
+        dbg.failCash += 1;
+        continue;
+      }
       c.entered = true;
+      dbg.buys += 1;
       orders.push({
         side: 'buy',
         mint,
@@ -169,6 +221,14 @@ await runBot({
       });
     }
 
+    if (dbg.batches % 20000 === 0) {
+      console.error(`DBG batches=${dbg.batches} trades=${dbg.tradeEvents} mints=${coins.size} checks=${dbg.entryChecks} failPos=${dbg.failPositions} failEntered=${dbg.failEntered} failTrades=${dbg.failTrades} failRealSol=${dbg.failRealSol} failMom=${dbg.failMomentum} buys=${dbg.buys} sells=${dbg.sells}`);
+    }
     return orders;
+  },
+  onDone(): void {
+    console.error(
+      `DBG DONE batches=${dbg.batches} trades=${dbg.tradeEvents} mints=${coins.size} checks=${dbg.entryChecks} failComplete/entered=${dbg.failComplete} failTrades=${dbg.failTrades} failHistory=${dbg.failHistory} failRealSol=${dbg.failRealSol} failMomentum=${dbg.failMomentum} failSize=${dbg.failSize} failCap=${dbg.failCap} failCash=${dbg.failCash} failPositions=${dbg.failPositions} buys=${dbg.buys} sells=${dbg.sells}`,
+    );
   },
 });
