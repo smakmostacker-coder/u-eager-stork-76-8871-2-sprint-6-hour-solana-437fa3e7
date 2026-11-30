@@ -12,14 +12,16 @@ cash (PnL > 0 after fees).
 
 Momentum scalper, one small bet per coin:
 
-- **Enter** a young coin only after a sharp early pump — price up ≥ 8% over its
-  last 5 trades, at least 6 trades seen, real SOL reserves ≥ 8 SOL.
+- **Enter** a young coin only on a sharp early pump — price up ≥ 12% over its
+  last 3 trades, at least 6 trades seen, real SOL reserves ≥ 8 SOL.
 - **Size**: 0.08 SOL per position (capped at 0.8% of the coin's real reserves,
   floored at 0.012 SOL so every round trip clears the 0.01 SOL guardrail),
-  at most 5 open positions, one round trip per mint.
-- **Exit fast**: take profit at +12%, stop loss at −5%, trailing exit at −6%
+  at most 5 open positions, one round trip per mint, at most 32 entries per run.
+- **Exit fast**: take profit at +8%, stop loss at −5%, trailing exit at −5%
   from the peak since entry, hard time exit after 1,200 slots (~8 minutes).
-  Nothing is held into the end of the window.
+  Sells use a 20% slippage allowance so a stop-loss fills during a dump instead
+  of being rejected and riding it down. A rejected sell is retried next batch;
+  nothing is held into the end of the window.
 - **Deterministic**: every decision comes from the replay stream only — no
   clock, no environment, no randomness — so the two harness executions produce
   identical action logs.

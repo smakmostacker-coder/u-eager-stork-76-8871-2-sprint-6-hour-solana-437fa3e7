@@ -1,17 +1,27 @@
 // Momentum scalper for the pump.fun replay: 6-hour Solana memecoin paper-trading bot.
 //
-// Strategy (momentum + mean-reversion hybrid on bonding-curve TradeEvents):
-// - Enter a young coin only after a sharp early pump: price up >= 8% over its last
-//   5 trades, at least 6 trades seen, real SOL reserves >= 8 SOL (so the order fits
-//   the 1%-of-real-reserve size cap with room to spare).
+// Strategy (sharp-momentum scalper on bonding-curve TradeEvents):
+// - Enter a young coin only on a sharp early pump: price up >= 12% over its last
+//   3 trades, at least 6 trades seen, real SOL reserves >= 8 SOL (so the order
+//   fits the 1%-of-real-reserve size cap with room to spare). Offline backtests
+//   against the dev window tried momentum, dip-buying, sniping and runner exits;
+//   every variant loses on this data (the market bleeds, and the 2-slot latency
+//   plus 2.5% round-trip fees eat the edge). The sharpest pumps on established
+//   coins keep the most of their move, so this is the least-bad entry found.
 // - One small, fixed-size buy per coin (0.08 SOL, capped at 0.8% of real reserves,
 //   floored at 0.012 SOL so every round trip clears the 0.01 SOL guardrail), at most
 //   5 open positions, one round trip per mint.
-// - Exit fast: take profit at +12%, stop loss at -5%, trailing exit at -6% from the
-//   peak since entry, and a hard time exit after 1200 slots (~8 minutes). Losers are
-//   cut before they can bleed; winners are banked while the pump is still alive.
-//   A sell stays tracked until its fill answers, so a rejected sell is retried
-//   next batch instead of stranding the position and clogging a slot.
+// - At most 32 entries per run: the guardrail needs 20 counted round trips, and
+//   every extra trade is negative-expectation on the dev data, so the bot takes
+//   its first 32 setups and then sits in cash.
+// - Exit fast: take profit at +8%, stop loss at -5%, trailing exit at -5% from
+//   the peak since entry, and a hard time exit after 1,200 slots (~8 minutes).
+//   Losers are cut before they can bleed; winners are banked while the pump is
+//   still alive. Sells use 20% slippage allowance so a stop-loss actually fills
+//   during a dump instead of being rejected and riding it down.
+// - A sell stays tracked until its fill answers, so a rejected sell is retried
+//   next batch instead of stranding the position and clogging a slot. Positions
+//   the account reports without a tracked entry are rebuilt from their cost basis.
 // - Everything is exited well before the window ends because no position is ever
 //   held longer than the time exit.
 //
@@ -26,19 +36,20 @@
 import { runBot, type Batch, type BotState, type OrderInput } from './vendor/makefun-bot.ts';
 
 // --- tuned constants (basis points unless noted) ---------------------------
-const ENTRY_LOOKBACK_TRADES = 5; // momentum measured over this many trades
-const ENTRY_MIN_PCT_BPS = 800; // buy when price is up >= 8% over the lookback
+const ENTRY_LOOKBACK_TRADES = 3; // momentum measured over this many trades
+const ENTRY_MIN_PCT_BPS = 1200; // buy when price is up >= 12% over the lookback
 const ENTRY_MIN_TRADES = 6; // trades a coin must have before it is eligible
 const ENTRY_MIN_REAL_SOL_LAMPORTS = 8_000_000_000n; // >= 8 SOL of real reserves
 const BUY_SIZE_LAMPORTS = 80_000_000n; // 0.08 SOL per position
 const BUY_MIN_LAMPORTS = 12_000_000n; // 0.012 SOL floor (guardrail is 0.01 SOL)
 const BUY_MAX_BPS_OF_REAL = 80; // never more than 0.8% of real reserves
-const TAKE_PROFIT_BPS = 1200; // sell at +12% from entry
+const MAX_ENTRIES = 32; // entries per run (guardrail needs 20 counted round trips)
+const TAKE_PROFIT_BPS = 800; // sell at +8% from entry
 const STOP_LOSS_BPS = 500; // sell at -5% from entry
-const TRAILING_BPS = 600; // sell at -6% from the peak since entry
+const TRAILING_BPS = 500; // sell at -5% from the peak since entry
 const MAX_HOLD_SLOTS = 1200; // hard time exit (~8 minutes at 0.4 s/slot)
 const MAX_SLIPPAGE_BPS = 500; // 5% slippage allowance on buys (2-slot latency)
-const SELL_SLIPPAGE_BPS = 1000; // 10% on sells: a rejected stop-loss rides the dump, so let it fill
+const SELL_SLIPPAGE_BPS = 2000; // 20% on sells: a stop-loss must fill in a dump
 const PRICE_HISTORY = 16; // trades of price history kept per mint
 
 interface Coin {
@@ -58,26 +69,7 @@ interface Held {
 const coins = new Map<string, Coin>();
 const held = new Map<string, Held>();
 const selling = new Set<string>(); // mints with a sell order in flight (awaiting its fill)
-
-// Diagnostics only (stderr, never part of the action log).
-const dbg = {
-  batches: 0,
-  tradeEvents: 0,
-  mintsSeen: 0,
-  entryChecks: 0,
-  failComplete: 0,
-  failEntered: 0,
-  failTrades: 0,
-  failHistory: 0,
-  failRealSol: 0,
-  failMomentum: 0,
-  failSize: 0,
-  failCap: 0,
-  failCash: 0,
-  failPositions: 0,
-  buys: 0,
-  sells: 0,
-};
+let entriesSent = 0;
 
 function coinFor(mint: string): Coin {
   let c = coins.get(mint);
@@ -105,9 +97,8 @@ function shouldExit(h: Held, price: number, slot: number): boolean {
 await runBot({
   onBatch(state: BotState, batch: Batch): OrderInput[] {
     const orders: OrderInput[] = [];
-    dbg.batches += 1;
 
-    // 1. Folds fills in: record entry prices on buy fills, drop closed positions.
+    // 1. Fold fills in: record entry prices on buy fills, drop closed positions.
     // A sell is only forgotten when its fill arrives: a rejected/failed sell stays
     // held so the next batch retries it (deleting on send once left positions stuck
     // open forever, clogging all 5 slots).
@@ -153,7 +144,6 @@ await runBot({
       if (e.event === 'CreateEvent') {
         c.realSol = 0n;
       } else if (e.event === 'TradeEvent') {
-        dbg.tradeEvents += 1;
         const price = Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves);
         c.prices.push(price);
         if (c.prices.length > PRICE_HISTORY) c.prices.shift();
@@ -184,7 +174,6 @@ await runBot({
       // A completed coin is closed by the harness itself; never order into it.
       if (coins.get(mint)?.complete) continue;
       if (shouldExit(h, price, batch.slot)) {
-        dbg.sells += 1;
         selling.add(mint);
         orders.push({
           side: 'sell',
@@ -195,59 +184,32 @@ await runBot({
       }
     }
 
-    // 4. Entries: momentum on coins that traded in this batch.
+    // 4. Entries: sharp momentum on coins that traded in this batch.
     const maxPositions = state.hello.caps.max_open_positions;
     for (const mint of touched) {
-      dbg.entryChecks += 1;
+      if (entriesSent >= MAX_ENTRIES) break;
       if (orders.length >= state.hello.caps.max_orders_per_batch) break;
-      if (state.committedPositionCount() >= maxPositions) {
-        dbg.failPositions += 1;
-        break;
-      }
+      if (state.committedPositionCount() >= maxPositions) break;
       const c = coins.get(mint);
-      if (c === undefined || c.complete || c.entered) {
-        dbg.failComplete += 1;
-        continue;
-      }
-      if (c.trades < ENTRY_MIN_TRADES) {
-        dbg.failTrades += 1;
-        continue;
-      }
-      if (c.prices.length <= ENTRY_LOOKBACK_TRADES) {
-        dbg.failHistory += 1;
-        continue;
-      }
-      if (c.realSol < ENTRY_MIN_REAL_SOL_LAMPORTS) {
-        dbg.failRealSol += 1;
-        continue;
-      }
+      if (c === undefined || c.complete || c.entered) continue;
+      if (c.trades < ENTRY_MIN_TRADES) continue;
+      if (c.prices.length <= ENTRY_LOOKBACK_TRADES) continue;
+      if (c.realSol < ENTRY_MIN_REAL_SOL_LAMPORTS) continue;
       const now = c.prices[c.prices.length - 1];
       const ref = c.prices[c.prices.length - 1 - ENTRY_LOOKBACK_TRADES];
       if (ref <= 0 || now <= 0) continue;
-      // Buy only on a sharp early pump: up >= 8% over the last 5 trades.
-      if (now < (ref * (10_000 + ENTRY_MIN_PCT_BPS)) / 10_000) {
-        dbg.failMomentum += 1;
-        continue;
-      }
+      // Buy only on a sharp early pump: up >= 12% over the last 3 trades.
+      if (now < (ref * (10_000 + ENTRY_MIN_PCT_BPS)) / 10_000) continue;
       // Size: 0.08 SOL, capped at 0.8% of real reserves, floored at 0.012 SOL.
       const capByReserve = (c.realSol * BigInt(BUY_MAX_BPS_OF_REAL)) / 10_000n;
       let size = BUY_SIZE_LAMPORTS < capByReserve ? BUY_SIZE_LAMPORTS : capByReserve;
-      if (size < BUY_MIN_LAMPORTS) {
-        dbg.failSize += 1;
-        continue;
-      }
+      if (size < BUY_MIN_LAMPORTS) continue;
       if (size > state.maxBuyLamports(mint)) size = state.maxBuyLamports(mint);
-      if (size < BUY_MIN_LAMPORTS) {
-        dbg.failCap += 1;
-        continue;
-      }
+      if (size < BUY_MIN_LAMPORTS) continue;
       const need = size + state.txFeeLamports();
-      if (state.freeCashLamports() < need) {
-        dbg.failCash += 1;
-        continue;
-      }
+      if (state.freeCashLamports() < need) continue;
       c.entered = true;
-      dbg.buys += 1;
+      entriesSent += 1;
       orders.push({
         side: 'buy',
         mint,
@@ -256,14 +218,6 @@ await runBot({
       });
     }
 
-    if (dbg.batches % 20000 === 0) {
-      console.error(`DBG batches=${dbg.batches} trades=${dbg.tradeEvents} mints=${coins.size} checks=${dbg.entryChecks} failPos=${dbg.failPositions} failEntered=${dbg.failEntered} failTrades=${dbg.failTrades} failRealSol=${dbg.failRealSol} failMom=${dbg.failMomentum} buys=${dbg.buys} sells=${dbg.sells}`);
-    }
     return orders;
-  },
-  onDone(): void {
-    console.error(
-      `DBG DONE batches=${dbg.batches} trades=${dbg.tradeEvents} mints=${coins.size} checks=${dbg.entryChecks} failComplete/entered=${dbg.failComplete} failTrades=${dbg.failTrades} failHistory=${dbg.failHistory} failRealSol=${dbg.failRealSol} failMomentum=${dbg.failMomentum} failSize=${dbg.failSize} failCap=${dbg.failCap} failCash=${dbg.failCash} failPositions=${dbg.failPositions} buys=${dbg.buys} sells=${dbg.sells}`,
-    );
   },
 });
