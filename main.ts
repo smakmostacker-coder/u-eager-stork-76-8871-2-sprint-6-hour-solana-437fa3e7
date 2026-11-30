@@ -10,6 +10,8 @@
 // - Exit fast: take profit at +12%, stop loss at -5%, trailing exit at -6% from the
 //   peak since entry, and a hard time exit after 1200 slots (~8 minutes). Losers are
 //   cut before they can bleed; winners are banked while the pump is still alive.
+//   A sell stays tracked until its fill answers, so a rejected sell is retried
+//   next batch instead of stranding the position and clogging a slot.
 // - Everything is exited well before the window ends because no position is ever
 //   held longer than the time exit.
 //
@@ -35,7 +37,8 @@ const TAKE_PROFIT_BPS = 1200; // sell at +12% from entry
 const STOP_LOSS_BPS = 500; // sell at -5% from entry
 const TRAILING_BPS = 600; // sell at -6% from the peak since entry
 const MAX_HOLD_SLOTS = 1200; // hard time exit (~8 minutes at 0.4 s/slot)
-const MAX_SLIPPAGE_BPS = 500; // 5% slippage allowance (2-slot latency)
+const MAX_SLIPPAGE_BPS = 500; // 5% slippage allowance on buys (2-slot latency)
+const SELL_SLIPPAGE_BPS = 1000; // 10% on sells: a rejected stop-loss rides the dump, so let it fill
 const PRICE_HISTORY = 16; // trades of price history kept per mint
 
 interface Coin {
@@ -54,6 +57,7 @@ interface Held {
 
 const coins = new Map<string, Coin>();
 const held = new Map<string, Held>();
+const selling = new Set<string>(); // mints with a sell order in flight (awaiting its fill)
 
 // Diagnostics only (stderr, never part of the action log).
 const dbg = {
@@ -104,17 +108,41 @@ await runBot({
     dbg.batches += 1;
 
     // 1. Folds fills in: record entry prices on buy fills, drop closed positions.
+    // A sell is only forgotten when its fill arrives: a rejected/failed sell stays
+    // held so the next batch retries it (deleting on send once left positions stuck
+    // open forever, clogging all 5 slots).
     for (const fill of batch.fills) {
-      if (fill.status !== 'filled') continue;
       if (fill.side === 'buy') {
-        const tokens = Number(fill.token_amount);
-        const paid = Number(fill.quote_lamports);
-        if (tokens > 0 && paid > 0) {
-          const entryPrice = paid / tokens;
-          held.set(fill.mint, { entryPrice, peakPrice: entryPrice, entrySlot: batch.slot });
+        if (fill.status === 'filled') {
+          const tokens = Number(fill.token_amount);
+          const paid = Number(fill.quote_lamports);
+          if (tokens > 0 && paid > 0) {
+            const entryPrice = paid / tokens;
+            held.set(fill.mint, { entryPrice, peakPrice: entryPrice, entrySlot: batch.slot });
+          }
         }
       } else {
-        held.delete(fill.mint);
+        selling.delete(fill.mint);
+        if (fill.status === 'filled') held.delete(fill.mint);
+      }
+    }
+
+    // 1b. Reconcile: any position the account reports without a held entry gets one
+    // from its own cost basis (self-heals a missed buy fill; entry clock restarts).
+    for (const [mint, pos] of state.positions) {
+      if (pos.token_amount === 0n) continue;
+      if (!held.has(mint)) {
+        const tokens = Number(pos.token_amount);
+        const cost = Number(pos.cost_lamports);
+        if (tokens > 0 && cost > 0) {
+          const entryPrice = cost / tokens;
+          const price = priceOf(state, mint);
+          held.set(mint, {
+            entryPrice,
+            peakPrice: price !== null && price > entryPrice ? price : entryPrice,
+            entrySlot: batch.slot,
+          });
+        }
       }
     }
 
@@ -135,10 +163,13 @@ await runBot({
       } else {
         c.complete = true;
         held.delete(e.mint);
+        selling.delete(e.mint);
       }
     }
 
     // 3. Exits: every held position, priced off the latest curve reserves.
+    // A sell stays in flight until its fill answers; only then is the position
+    // forgotten, so a rejected sell is retried next batch instead of stranded.
     for (const [mint, h] of held) {
       const price = priceOf(state, mint);
       if (price === null) continue;
@@ -146,17 +177,21 @@ await runBot({
       const pos = state.positions.get(mint);
       if (pos === undefined || pos.token_amount === 0n) {
         held.delete(mint);
+        selling.delete(mint);
         continue;
       }
+      if (selling.has(mint)) continue;
+      // A completed coin is closed by the harness itself; never order into it.
+      if (coins.get(mint)?.complete) continue;
       if (shouldExit(h, price, batch.slot)) {
         dbg.sells += 1;
+        selling.add(mint);
         orders.push({
           side: 'sell',
           mint,
           token_amount: pos.token_amount,
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
+          max_slippage_bps: SELL_SLIPPAGE_BPS,
         });
-        held.delete(mint);
       }
     }
 
