@@ -1,0 +1,31 @@
+# Sprint Scalper — 6-Hour Solana Memecoin Paper-Trading Bot
+
+[![make.fun](https://make.fun/badge/u-eager-stork-76-8871-2-sprint-6-hour-solana-437fa3e7.svg)](https://make.fun/competitions/u-eager-stork-76-8871-2-sprint-6-hour-solana-437fa3e7)
+
+Entry for **"$2 Sprint: 6-Hour Solana Memecoin Paper-Trading Bot"**
+(`u-eager-stork-76-8871-2-sprint-6-hour-solana-437fa3e7`): a bot that trades
+10 SOL of paper money on a 6-hour replay of Solana memecoin (pump.fun
+bonding-curve) data. Places go by net PnL in SOL; the bot must beat holding
+cash (PnL > 0 after fees).
+
+## Strategy
+
+Momentum scalper, one small bet per coin:
+
+- **Enter** a young coin only after a sharp early pump — price up ≥ 8% over its
+  last 5 trades, at least 6 trades seen, real SOL reserves ≥ 8 SOL.
+- **Size**: 0.08 SOL per position (capped at 0.8% of the coin's real reserves,
+  floored at 0.012 SOL so every round trip clears the 0.01 SOL guardrail),
+  at most 5 open positions, one round trip per mint.
+- **Exit fast**: take profit at +12%, stop loss at −5%, trailing exit at −6%
+  from the peak since entry, hard time exit after 1,200 slots (~8 minutes).
+  Nothing is held into the end of the window.
+- **Deterministic**: every decision comes from the replay stream only — no
+  clock, no environment, no randomness — so the two harness executions produce
+  identical action logs.
+
+## Files
+
+- `main.ts` — the bot (Node 22 TypeScript, stdlib only, no network).
+- `vendor/makefun-bot.ts` — the kit's `agent-fun/replay/v2` wire shim.
+- `LICENSE` — MIT.
